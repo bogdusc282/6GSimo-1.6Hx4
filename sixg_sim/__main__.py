@@ -103,6 +103,22 @@ def main() -> None:
             f"avg_cp_latency_s={cp_sum.get('avg_cp_latency_s', 0.0):.6f}"
             f"{extra}{extra2}{extra3}{extra4}"
         )
+        if cp_sum.get("x4_use_ollama_latency", False):
+            samples = int(cp_sum.get("x4_ollama_latency_samples", 0) or 0)
+            failures = int(cp_sum.get("x4_ollama_latency_failures", 0) or 0)
+            if samples > 0:
+                print(
+                    "Ollama latency applied: "
+                    f"model={cp_sum.get('x4_ollama_model', '')}, "
+                    f"samples={samples}, "
+                    f"avg_ollama_latency_s={cp_sum.get('x4_avg_ollama_latency_s', 0.0):.6f}, "
+                    f"failures={failures}"
+                )
+            else:
+                print(
+                    "Ollama latency enabled, but no successful Ollama inference was sampled "
+                    "(modeled fallback latency was used)."
+                )
 
     log_path = _scenario_adjacent_path(scenario_path, args.packet_log)
     if not sim.packet_tracing:

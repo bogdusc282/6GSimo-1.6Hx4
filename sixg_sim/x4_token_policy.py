@@ -17,7 +17,11 @@ Enable with ``X4_TOKEN_MODE=provisioned`` or ``X4_TOKEN_MODE=ondemand``, then ru
 
 from __future__ import annotations
 
+import json
 import os
+import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -104,6 +108,11 @@ class X4TokenPolicyConfig:
     tokens_per_decision: int
     price_reserved_per_1m_tok_s: float
     ondemand_price_mult: float
+    use_ollama_latency: bool
+    ollama_model: str
+    ollama_base_url: str
+    ollama_timeout_s: float
+    ollama_fallback_modeled_latency: bool
 
     @classmethod
     def from_env(cls) -> X4TokenPolicyConfig:
@@ -123,6 +132,13 @@ class X4TokenPolicyConfig:
             tokens_per_decision=tok,
             price_reserved_per_1m_tok_s=max(0.0, _env_float("X4_PRICE_RESERVED_PER_1M_TOK_S", 2.0)),
             ondemand_price_mult=max(1.0, _env_float("X4_ONDEMAND_PRICE_MULT", 1.25)),
+            use_ollama_latency=(os.environ.get("X4_USE_OLLAMA_LATENCY", "").strip().lower() in ("1", "true", "yes", "on")),
+            ollama_model=str(os.environ.get("OLLAMA_MODEL", "llama3.2")).strip() or "llama3.2",
+            ollama_base_url=str(os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")).strip().rstrip("/"),
+            ollama_timeout_s=max(1.0, _env_float("OLLAMA_TIMEOUT_S", 30.0)),
+            ollama_fallback_modeled_latency=(
+                os.environ.get("X4_OLLAMA_FALLBACK_MODELED_LATENCY", "1").strip().lower() in ("1", "true", "yes", "on")
+            ),
         )
 
     def service_time_s(self) -> float:
@@ -169,6 +185,9 @@ class ControlPlaneAISingleX4(ControlPlaneBase):
         self.bucket = self.config.make_bucket()
         self.x4_token_wait_total_s = 0.0
         self._last_x4_token_wait_s = 0.0
+        self.ollama_latency_samples: int = 0
+        self.ollama_latency_failures: int = 0
+        self.ollama_latency_total_s: float = 0.0
         svc = self.config.service_time_s()
         self.cp_server = ControlPlaneServer(
             svc,
@@ -182,6 +201,67 @@ class ControlPlaneAISingleX4(ControlPlaneBase):
 
     def iter_servers(self) -> list[ControlPlaneServer]:
         return [self.cp_server]
+
+    def _build_ollama_prompt(self, request: CPRequest) -> str:
+        # Small deterministic prompt: we only need inference duration for simulation timing.
+        return (
+            "Return a short routing/control decision as plain text.\n"
+            f"ue_id={request.ue_id}\n"
+            f"slice_id={request.slice_id}\n"
+            f"event_type={request.event_type}\n"
+            f"kpis={json.dumps(request.kpis, separators=(',', ':'))}\n"
+        )
+
+    def _measure_ollama_latency_s(self, request: CPRequest) -> float:
+        url = f"{self.config.ollama_base_url}/api/generate"
+        body = json.dumps(
+            {
+                "model": self.config.ollama_model,
+                "prompt": self._build_ollama_prompt(request),
+                "stream": False,
+                "options": {"temperature": 0},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        t0 = time.perf_counter()
+        with urllib.request.urlopen(req, timeout=self.config.ollama_timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        wall_s = max(1e-9, time.perf_counter() - t0)
+        api_s = float(payload.get("total_duration") or 0.0) / 1e9
+        infer_s = api_s if api_s > 0.0 else wall_s
+        self.ollama_latency_samples += 1
+        self.ollama_latency_total_s += float(infer_s)
+        return max(1e-6, float(infer_s))
+
+    def _service_time_for_request_s(self, request: CPRequest) -> float:
+        modeled = self.config.service_time_s()
+        if not self.config.use_ollama_latency:
+            return modeled
+        try:
+            return self._measure_ollama_latency_s(request)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError, OSError):
+            self.ollama_latency_failures += 1
+            if self.config.ollama_fallback_modeled_latency:
+                return modeled
+            raise
+
+    def _enqueue_with_service_time(self, t_now: float, service_s: float) -> tuple[float, float, float, float]:
+        service_time = max(1e-6, float(service_s))
+        start_service_time = max(float(t_now), float(self.cp_server.next_available_time))
+        waiting_time = start_service_time - float(t_now)
+        end_service_time = start_service_time + service_time
+        total_time = end_service_time - float(t_now)
+        self.cp_server.next_available_time = end_service_time
+        self.cp_server.total_requests += 1
+        self.cp_server.total_waiting_time_s += waiting_time
+        self.cp_server.total_service_time_s += service_time
+        self.cp_server.total_latency_time_s += total_time
+        return end_service_time, waiting_time, service_time, total_time
 
     def process_request(
         self,
@@ -199,7 +279,8 @@ class ControlPlaneAISingleX4(ControlPlaneBase):
         self.x4_token_wait_total_s += token_wait
         self._last_x4_token_wait_s = token_wait
 
-        end_t, w_srv, s, _ = self.cp_server.enqueue_at(t_ready)
+        s = self._service_time_for_request_s(request)
+        end_t, w_srv, s, _ = self._enqueue_with_service_time(t_ready, s)
         total_wait = token_wait + w_srv
         total_lat = total_wait + s
 
@@ -257,6 +338,14 @@ class ControlPlaneAISingleX4(ControlPlaneBase):
                 "x4_usage_cost": usage,
                 "llm_cost_total": usage + reservation,
                 "llm_cost_per_decision": ((usage + reservation) / n) if n else 0.0,
+                "x4_use_ollama_latency": self.config.use_ollama_latency,
+                "x4_ollama_model": self.config.ollama_model if self.config.use_ollama_latency else "",
+                "x4_ollama_base_url": self.config.ollama_base_url if self.config.use_ollama_latency else "",
+                "x4_ollama_latency_samples": self.ollama_latency_samples,
+                "x4_ollama_latency_failures": self.ollama_latency_failures,
+                "x4_avg_ollama_latency_s": (
+                    self.ollama_latency_total_s / self.ollama_latency_samples if self.ollama_latency_samples else 0.0
+                ),
             }
         )
         return d

@@ -119,7 +119,7 @@ UE (phone) → gNB (radio) → AMF / SMF / PCF (signalling) → UPF (forwarding)
 
 - **Control-plane** messages set up the connection at the start (registration, session).
 - **User-plane** messages are the actual traffic for most of the run.
-- The **AI control plane** approves signalling steps. It is **simulated** (fixed timing and token counts), not a real chat model.
+- The **AI control plane** approves signalling steps and contributes to setup latency/cost metrics.
 
 ---
 
@@ -139,7 +139,7 @@ Each AI decision spends **tokens**. This lab runs the **same network twice**:
 From the project folder (no `pip install` needed for this script):
 
 ```bash
-S2_EVENT_DRIVEN_CP=1 S2_MIN_INTER_DECISION_S=10 \
+CP_EVENT_DRIVEN_ENABLED=1 CP_EVENT_MIN_INTERVAL_S=10 \
   python sixg_sim/examples/demo_x4_token_compare.py --compare --until 120
 
 python sixg_sim/examples/plot_x4_compare.py
@@ -147,7 +147,7 @@ python sixg_sim/examples/plot_x4_compare.py
 
 Line 1 runs **both** strategies (~2 minutes). Line 2 prints a comparison table and writes a chart.
 
-The two variables on line 1 create **more AI decisions** during the run so the difference is visible. Details: [S2 event-driven CP](#s2-event-driven-cp) in Advanced.
+The two variables on line 1 create **more AI decisions** during the run so the difference is visible.
 
 ### Chart and plot script
 
@@ -214,9 +214,47 @@ Row by row:
 | **usage cost** | Charge for tokens actually consumed | On-demand **usage** line can look higher (price multiplier on pay-as-you-go) |
 | **reservation cost** | Fixed charge for the reserved token pipe (provisioned only) | **0.96** on provisioned; **0** on on-demand |
 | **total cost** | Usage + reservation | Provisioned **1.80** > on-demand **1.15** here — you paid for the reserved pipe even when AI was not busy |
-| **CP decisions** | How many AI decisions ran | Usually close (e.g. 21 vs 23): extra decisions depend on random traffic and queue timing, so ±1–3 between two separate runs is normal — compare latency and cost, not this count |
+| **CP decisions** | How many AI decisions ran | Usually close (e.g. 21 vs 23); small differences between runs are normal |
 
 **Takeaway:** provisioned trades **money for stability** (no token waits, steadier latency). On-demand trades **latency spikes for lower total cost** when decisions arrive in bursts. Your numbers should show the same pattern; exact values vary slightly each run.
+
+### Set token-bucket parameters (optional)
+
+You configure the bucket with environment variables **before** running. You do **not** set token wait time directly — the simulator **calculates** it from bucket state at each AI decision.
+
+| You set (input) | Example | Effect |
+|-----------------|---------|--------|
+| `X4_TOKEN_MODE` | `provisioned` or `ondemand` | Strategy |
+| `X4_TOKEN_RATE` | `4000` | Token throughput (tokens/second) |
+| `X4_TOKEN_BURST` | `6000` | On-demand burst buffer size |
+| `X4_TOKENS_PER_DECISION` | `3000` | Tokens spent per AI decision (default: `CP_TOKENS_INPUT` + `CP_TOKENS_OUTPUT`) |
+
+| You read (output) | Where | Meaning |
+|-------------------|-------|---------|
+| `x4_avg_token_wait_s` | `summary_x4_*.json` → `control_plane` | **Calculated** average time waiting for tokens |
+| `avg_cp_latency_s` | same | **Calculated** total AI delay (token wait + queue + inference) |
+| `x4_reservation_cost` | same | **Calculated** provisioned pipe charge (0 on on-demand) |
+
+**Reservation cost** is also calculated, not set directly. You tune the price with `X4_PRICE_RESERVED_PER_1M_TOK_S` (default `2.0`). The simulator computes:
+
+`reservation_cost = (X4_TOKEN_RATE × run_duration) ÷ 1e6 × X4_PRICE_RESERVED_PER_1M_TOK_S`
+
+Only applies when `X4_TOKEN_MODE=provisioned`.
+
+Example with custom bucket settings:
+
+```bash
+X4_TOKEN_MODE=ondemand \
+X4_TOKEN_RATE=3000 \
+X4_TOKEN_BURST=5000 \
+X4_TOKENS_PER_DECISION=3000 \
+CP_EVENT_DRIVEN_ENABLED=1 CP_EVENT_MIN_INTERVAL_S=10 \
+python sixg_sim/examples/demo_x4_token_compare.py --compare --until 120
+```
+
+How wait time is computed: if the bucket has enough tokens, wait = 0; otherwise  
+`wait = missing_tokens ÷ refill_speed`.  
+Full mechanics: [X4 token bucket details](#x4-how-token-waiting-is-simulated) in Advanced.
 
 ---
 
@@ -347,16 +385,17 @@ Token counts are **not** parsed from message text — each call uses fixed `CP_T
 
 ### X4: how token waiting is simulated
 
-No external LLM. Timing comes from parameters (`X4_TOKEN_RATE`, token counts from the cost model).
+By default, timing comes from parameters (`X4_TOKEN_RATE`, token counts from the cost model).
 
 Each decision uses **3000 tokens** by default (2000 in + 1000 out). A **token bucket** runs before inference:
 
 1. **Refill** — bucket gains tokens over time, up to a cap.
 2. **Acquire** — enough tokens → spend them, no wait.
 3. **Wait** — not enough → delay until refill: `wait = tokens needed ÷ refill speed`.
-4. **Infer** — fixed duration: `tokens per decision ÷ X4_TOKEN_RATE` (default 3000 ÷ 4000 = 0.75 s).
+4. **Infer** — by default, fixed duration: `tokens per decision ÷ X4_TOKEN_RATE` (default 3000 ÷ 4000 = 0.75 s).  
+   Optional: set `X4_USE_OLLAMA_LATENCY=1` to measure inference duration from a local Ollama call instead.
 
-`X4_TOKEN_RATE` is a **setting**, not measured from hardware. It controls both refill speed and inference duration.
+`X4_TOKEN_RATE` is a **setting** that controls refill speed and the default modeled inference duration.
 
 | Mode | Bucket at start | Refill | Typical token wait |
 |------|-----------------|--------|-------------------|
@@ -373,8 +412,15 @@ End-to-end CP delay = token wait + queue wait + inference time.
 | `X4_TOKEN_MODE` | `provisioned` | `provisioned` or `ondemand` |
 | `X4_TOKEN_RATE` | `4000` | Tokens per second |
 | `X4_TOKEN_BURST` | `6000` | On-demand burst buffer |
+| `X4_USE_OLLAMA_LATENCY` | `0` | If `1`, use local Ollama inference time for processing latency |
+| `OLLAMA_MODEL` | `llama3.2` | Ollama model tag (when `X4_USE_OLLAMA_LATENCY=1`) |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama API base URL |
+| `OLLAMA_TIMEOUT_S` | `30` | Ollama request timeout (seconds) |
 | `X4_PRICE_RESERVED_PER_1M_TOK_S` | `2.0` | Provisioned pipe cost |
 | `X4_ONDEMAND_PRICE_MULT` | `1.25` | On-demand usage multiplier |
+
+If Ollama fails or times out, X4 falls back to modeled latency by default (`X4_OLLAMA_FALLBACK_MODELED_LATENCY=1`).
+When enabled, `summary.json` includes `x4_use_ollama_latency`, `x4_ollama_latency_samples`, `x4_ollama_latency_failures`, and `x4_avg_ollama_latency_s`.
 
 Run one X4 mode only (requires `pip install -e .`):
 
@@ -388,8 +434,10 @@ Used in the X4 lab to generate extra AI decisions when the network is busy.
 
 | Variable | Value in X4 lab | Meaning |
 |----------|-----------------|---------|
-| `S2_EVENT_DRIVEN_CP` | `1` | After each simulated event, if a gNB queue has ≥ 7 packets **or** a UPF queue has ≥ 200, send an extra AI decision (`CP_EVENT_DRIVEN_TRIGGER`) |
-| `S2_MIN_INTER_DECISION_S` | `10` | Minimum seconds between those extra decisions |
+| `CP_EVENT_DRIVEN_ENABLED` | `1` | After each simulated event, if a gNB queue has ≥ 7 packets **or** a UPF queue has ≥ 200, send an extra AI decision (`CP_EVENT_DRIVEN_TRIGGER`) |
+| `CP_EVENT_MIN_INTERVAL_S` | `10` | Minimum seconds between those extra decisions |
+
+Legacy names still work: `S2_EVENT_DRIVEN_CP` and `S2_MIN_INTER_DECISION_S`.
 
 Without these, a run may only have a few AI decisions at startup and the X4 comparison is harder to see.
 

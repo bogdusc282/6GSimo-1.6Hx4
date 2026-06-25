@@ -31,7 +31,7 @@ Optional PNG (needs matplotlib in a venv; SVG works without any install)::
 
 Generate more AI load (recommended for visible token waits)::
 
-    S2_EVENT_DRIVEN_CP=1 S2_MIN_INTER_DECISION_S=10 \\
+    CP_EVENT_DRIVEN_ENABLED=1 CP_EVENT_MIN_INTERVAL_S=10 \\
       python sixg_sim/examples/demo_x4_token_compare.py --compare --until 120
 
 Environment variables
@@ -49,6 +49,14 @@ Environment variables
     Reservation cost for provisioned pipe ($/1M token-seconds, default ``2.0``).
 ``X4_ONDEMAND_PRICE_MULT``
     Multiplier on usage cost for on-demand (default ``1.25``).
+``X4_USE_OLLAMA_LATENCY``
+    If ``1``, use Ollama inference duration as AI processing latency in X4.
+``OLLAMA_MODEL``
+    Ollama model tag when ``X4_USE_OLLAMA_LATENCY=1`` (default ``llama3.2``).
+``OLLAMA_BASE_URL``
+    Ollama API base URL (default ``http://127.0.0.1:11434``).
+``OLLAMA_TIMEOUT_S``
+    Ollama request timeout in seconds (default ``30``).
 """
 
 from __future__ import annotations
@@ -92,6 +100,8 @@ def measure_run(
 def _run_one_mode(mode: str, until: float) -> dict:
     """Run simulation for one X4 mode and return the summary payload."""
     os.environ["X4_TOKEN_MODE"] = mode
+    ollama_cfg_set = bool((os.environ.get("OLLAMA_MODEL") or "").strip() or (os.environ.get("OLLAMA_BASE_URL") or "").strip())
+    ollama_latency_enabled = (os.environ.get("X4_USE_OLLAMA_LATENCY", "").strip().lower() in ("1", "true", "yes", "on"))
     sim = build_simulation()
     sim.run(until=until)
     from sixg_sim.control_plane import control_plane_summary_for_sim
@@ -111,6 +121,22 @@ def _run_one_mode(mode: str, until: float) -> dict:
             f"x4_avg_token_wait_s={cp_sum.get('x4_avg_token_wait_s', 0):.6f}, "
             f"llm_cost_total={cp_sum.get('llm_cost_total', 0):.6f}"
         )
+        if ollama_cfg_set and not ollama_latency_enabled:
+            print("  note: OLLAMA_* is set, but X4_USE_OLLAMA_LATENCY is off (using modeled latency).")
+        if cp_sum.get("x4_use_ollama_latency", False):
+            samples = int(cp_sum.get("x4_ollama_latency_samples", 0) or 0)
+            failures = int(cp_sum.get("x4_ollama_latency_failures", 0) or 0)
+            if samples > 0:
+                print(
+                    f"  ollama latency applied: model={cp_sum.get('x4_ollama_model', '')}, "
+                    f"samples={samples}, avg={cp_sum.get('x4_avg_ollama_latency_s', 0.0):.6f}s, "
+                    f"failures={failures}"
+                )
+            else:
+                print(
+                    "  ollama latency enabled, but no successful inference sample "
+                    "(modeled fallback used)."
+                )
     return {
         "x4_token_mode": mode,
         "until_s": until,

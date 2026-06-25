@@ -1,9 +1,13 @@
 """Event-driven control-plane triggers (scenario S2).
 
-When ``S2_EVENT_DRIVEN_CP`` is enabled, after each discrete event the simulator may
-submit an additional CP request (same path as periodic dummy heartbeats) if queue
-backlogs exceed env-configured thresholds and the minimum inter-decision gap has
-elapsed."""
+When event-driven CP is enabled, after each discrete event the simulator may submit
+an additional CP request (same path as periodic dummy heartbeats) if queue backlogs
+exceed thresholds and the minimum inter-decision gap has elapsed.
+
+Preferred env names:
+- ``CP_EVENT_DRIVEN_ENABLED`` (legacy: ``S2_EVENT_DRIVEN_CP``)
+- ``CP_EVENT_MIN_INTERVAL_S`` (legacy: ``S2_MIN_INTER_DECISION_S``)
+"""
 
 from __future__ import annotations
 
@@ -28,6 +32,15 @@ def _truthy_env(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _truthy_env_any(*names: str) -> bool:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is None or str(raw).strip() == "":
+            continue
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None or str(raw).strip() == "":
@@ -36,6 +49,18 @@ def _env_float(name: str, default: float) -> float:
         return float(raw)
     except ValueError:
         return default
+
+
+def _env_float_any(names: tuple[str, ...], default: float) -> float:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            return float(raw)
+        except ValueError:
+            return default
+    return default
 
 
 def _env_int(name: str, default: int) -> int:
@@ -49,7 +74,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def s2_event_driven_cp_enabled() -> bool:
-    return _truthy_env("S2_EVENT_DRIVEN_CP")
+    return _truthy_env_any("CP_EVENT_DRIVEN_ENABLED", "S2_EVENT_DRIVEN_CP")
 
 
 def _ran_backlog(ran: object) -> int:
@@ -69,7 +94,7 @@ def _upf_total_backlog(upf: object) -> int:
 
 
 def _should_trigger_s2(sim: Any, t_now: float) -> bool:
-    min_gap = max(0.0, _env_float("S2_MIN_INTER_DECISION_S", 30.0))
+    min_gap = max(0.0, _env_float_any(("CP_EVENT_MIN_INTERVAL_S", "S2_MIN_INTER_DECISION_S"), 30.0))
     last = float(getattr(sim, "_s2_event_cp_last_t", -1e99))
     if t_now - last < min_gap:
         return False
